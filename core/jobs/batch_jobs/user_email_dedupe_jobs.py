@@ -14,12 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Jobs that make sure no two users share an email address.
+"""Jobs that repair emails that are linked to many users.
 
 FirebaseServerSyncJob matches Firebase accounts to users by email, so it refuses
-to change anything while users share one. For each shared email, these jobs let
-one user keep it and replace the email of every other user with a placeholder.
-get_sort_key() decides who keeps the email:
+to change anything while an email is linked to many users. For each such email,
+these jobs let one user keep it and replace the email of every other user with a
+placeholder. get_email_conflict_rank() decides who keeps the email:
 
 - Live users come before users marked as deleted, who can't sign in anyway.
 - Active users (see FullUserWithEmail.is_active) come before inactive ones.
@@ -56,7 +56,10 @@ from collections import abc
 
 from core.jobs import base_jobs, job_utils
 from core.jobs.io import ndb_io
-from core.jobs.transforms import job_result_transforms, user_transforms
+from core.jobs.transforms import (
+    job_result_transforms,
+    user_reference_transforms,
+)
 from core.jobs.types import job_run_result
 from core.platform import models
 
@@ -132,11 +135,11 @@ _PLACEHOLDER_EMAIL_DOMAIN = 'duplicate.invalid'
 _NEVER_LOGGED_IN = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
 
 
-class SortKey(NamedTuple):
-    """Ranks users who share an email. The "greatest" key keeps the email.
+class EmailConflictRank(NamedTuple):
+    """Ranks users who share an email. The highest rank keeps the email.
 
-    Keys are compared field by field, in order, so a field only matters when all
-    of the fields before it are equal.
+    Ranks are compared field by field, in order, so a field only matters when
+    all of the fields before it are equal. Equal ranks are reported as errors.
     """
 
     # Whether the user is not marked as deleted. True beats False.
@@ -149,7 +152,7 @@ class SortKey(NamedTuple):
     last_logged_in: datetime.datetime
 
 
-class CoGroupByKeyModels(TypedDict):
+class UserAuthAndSettingsModels(TypedDict):
     """The models that CoGroupByKey grouped under one user ID.
 
     NOTE: Each model's ID is the user ID, so there is at most one of each kind.
@@ -186,30 +189,33 @@ class FullUserWithEmail:
         return not self.settings_model.deleted
 
 
-def get_sort_key(user: FullUserWithEmail) -> SortKey:
-    """Returns the key that decides which user keeps a shared email.
+def get_email_conflict_rank(
+    user: FullUserWithEmail,
+) -> EmailConflictRank:
+    """Returns the rank that decides which user keeps a shared email.
 
-    To change the decision, change the fields of SortKey and fill them in here.
+    To change the decision, change the fields of EmailConflictRank and fill them
+    in here.
 
     Args:
         user: FullUserWithEmail. The user to rank.
 
     Returns:
-        SortKey. The user's key.
+        EmailConflictRank. The user's rank.
     """
-    return SortKey(
+    return EmailConflictRank(
         is_live=user.is_live,
         is_active=user.is_active,
         last_logged_in=user.settings_model.last_logged_in or _NEVER_LOGGED_IN,
     )
 
 
-class RepairDuplicateUserEmailsJobBase(base_jobs.JobBase):
-    """Replaces emails until every user has a different one.
+class RepairEmailsLinkedToManyUsersJobBase(base_jobs.JobBase):
+    """Repairs emails that are linked to many users.
 
-    After a run with DRY_RUN=False that outputs no errors, no two users have the
-    same email, ignoring case. Profiles and users without an email are excluded
-    (see the module docstring).
+    After a run with DRY_RUN=False that outputs no errors, no email is linked to
+    more than one user, ignoring case. Profiles and users without an email are
+    excluded (see the module docstring).
 
     This is not guaranteed to last, because nothing enforces that emails are
     unique: user_services.create_new_user() doesn't check whether another user
@@ -265,32 +271,34 @@ class RepairDuplicateUserEmailsJobBase(base_jobs.JobBase):
         active_user_ids = (
             users_by_email
             | 'Get live users who share an email'
-            >> beam.FlatMapTuple(_yield_live_user_ids_if_shared)
+            >> beam.FlatMapTuple(_yield_live_user_ids_sharing_email)
             | 'Get active user IDs'
-            >> user_transforms.FilterReferencedUserIds(
-                ignored_model_classes=_SIGNUP_MODELS
+            >> user_reference_transforms.KeepUsersReferencedBySomeModel(
+                excluded_model_classes=_SIGNUP_MODELS
             )
             | 'Collect active user IDs' >> beam.combiners.ToSet()
         )
 
-        outputs = users_by_email | 'Dedupe emails' >> beam.FlatMapTuple(
-            _dedupe_email,
-            active_user_id_set=beam.pvalue.AsSingleton(active_user_ids),
-        ).with_outputs(
-            _OUTPUT_OK, _OUTPUT_ERR, _OUTPUT_REPLACED_EMAIL, _OUTPUT_PUT
+        outcomes_by_tag = users_by_email | 'Resolve email conflicts' >> (
+            beam.FlatMapTuple(
+                _resolve_email_conflict,
+                all_active_user_ids=beam.pvalue.AsSingleton(active_user_ids),
+            ).with_outputs(
+                _OUTPUT_OK, _OUTPUT_ERR, _OUTPUT_REPLACED_EMAIL, _OUTPUT_PUT
+            )
         )
 
-        replaced_emails = outputs[_OUTPUT_REPLACED_EMAIL]
+        replaced_emails = outcomes_by_tag[_OUTPUT_REPLACED_EMAIL]
         if self.DRY_RUN:
             prefix = 'WOULD REPLACE EMAIL'
         else:
             prefix = 'REPLACED EMAIL'
             replaced_emails |= 'Wait on puts' >> beam.WaitOn(
-                outputs[_OUTPUT_PUT] | ndb_io.PutModels()
+                outcomes_by_tag[_OUTPUT_PUT] | ndb_io.PutModels()
             )
 
         return (
-            outputs
+            outcomes_by_tag
             | 'Format oks and errs'
             >> job_result_transforms.FromTaggedOutputs(_OUTPUT_OK, _OUTPUT_ERR),
             replaced_emails
@@ -301,26 +309,27 @@ class RepairDuplicateUserEmailsJobBase(base_jobs.JobBase):
         ) | 'Flatten outputs' >> beam.Flatten()
 
 
-class AuditDuplicateUserEmailsJob(RepairDuplicateUserEmailsJobBase):
+class AuditEmailsLinkedToManyUsersJob(RepairEmailsLinkedToManyUsersJobBase):
     """Reports the changes without saving them."""
 
     DRY_RUN = True
 
 
-class RepairDuplicateUserEmailsJob(RepairDuplicateUserEmailsJobBase):
+class RepairEmailsLinkedToManyUsersJob(RepairEmailsLinkedToManyUsersJobBase):
     """Saves the changes to the datastore."""
 
     DRY_RUN = False
 
 
 def _yield_full_user_with_email(
-    _: str, group_dict: CoGroupByKeyModels
+    _: str, group_dict: UserAuthAndSettingsModels
 ) -> abc.Iterator[FullUserWithEmail]:
     """Yields the user, unless they are a profile or have no email.
 
     Args:
         _: str. The ID of the user.
-        group_dict: CoGroupByKeyModels. The user's models, grouped by kind.
+        group_dict: UserAuthAndSettingsModels. The user's models, grouped by
+            kind.
 
     Yields:
         FullUserWithEmail. The user.
@@ -334,7 +343,7 @@ def _yield_full_user_with_email(
     yield FullUserWithEmail(settings_model)
 
 
-def _yield_live_user_ids_if_shared(
+def _yield_live_user_ids_sharing_email(
     _: str, users: abc.Iterable[FullUserWithEmail]
 ) -> abc.Iterator[str]:
     """Yields the IDs of the live users, if more than one user has the email.
@@ -351,19 +360,19 @@ def _yield_live_user_ids_if_shared(
         yield from (user.user_id for user in user_list if user.is_live)
 
 
-def _dedupe_email(
+def _resolve_email_conflict(
     _: str,
     users: abc.Iterable[FullUserWithEmail],
     # NOTE: FlatMapTuple needs side inputs to have defaults. SideInputParam
     # raises an error if the side input is missing.
-    active_user_id_set: abc.Set[str] = beam.DoFn.SideInputParam,
+    all_active_user_ids: abc.Set[str] = beam.DoFn.SideInputParam,
 ) -> abc.Iterator[beam.TaggedOutput]:
     """Tags the changes that leave the email with only one of its users.
 
     Args:
         _: str. The lowercase email.
         users: iterable(FullUserWithEmail). Every user with the email.
-        active_user_id_set: set(str). The IDs of the active users among all
+        all_active_user_ids: set(str). The IDs of the active users among all
             users who share an email.
 
     Yields:
@@ -373,14 +382,16 @@ def _dedupe_email(
         a message and _OUTPUT_PUT with a new model for each other user.
     """
     user_list = [
-        dataclasses.replace(user, is_active=user.user_id in active_user_id_set)
+        dataclasses.replace(user, is_active=user.user_id in all_active_user_ids)
         for user in users
     ]
     if len(user_list) == 1:
         yield beam.TaggedOutput(_OUTPUT_OK, 1)
         return
 
-    keeper, *others = sorted(user_list, key=get_sort_key, reverse=True)
+    keeper, *others = sorted(
+        user_list, key=get_email_conflict_rank, reverse=True
+    )
     user_ids = sorted(user.user_id for user in user_list)
 
     if any(user.is_active for user in others):
@@ -390,7 +401,7 @@ def _dedupe_email(
             f'Users({user_ids=}) share an email, but '
             f'Users({active_user_ids=}) have activity to lose',
         )
-    elif get_sort_key(keeper) == get_sort_key(others[0]):
+    elif get_email_conflict_rank(keeper) == get_email_conflict_rank(others[0]):
         yield beam.TaggedOutput(
             _OUTPUT_ERR,
             f'Users({user_ids=}) share an email, but are tied for keeping it',

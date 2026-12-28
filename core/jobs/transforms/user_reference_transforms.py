@@ -34,7 +34,7 @@ datastore_services = models.Registry.import_datastore_services()
 
 
 # TODO(#15613): Here we use MyPy ignore because Apache Beam lacks type hints.
-class FilterReferencedUserIds(beam.PTransform):  # type: ignore[misc]
+class KeepUsersReferencedBySomeModel(beam.PTransform):  # type: ignore[misc]
     """Keeps the user IDs that some storage model refers to.
 
     Each storage model class checks every user ID once, with its own
@@ -44,24 +44,24 @@ class FilterReferencedUserIds(beam.PTransform):  # type: ignore[misc]
 
     def __init__(
         self,
-        ignored_model_classes: abc.Iterable[type[base_models.BaseModel]] = (),
+        excluded_model_classes: abc.Iterable[type[base_models.BaseModel]] = (),
         label: str | None = None,
     ) -> None:
         """Initializes the transform.
 
         Args:
-            ignored_model_classes: iterable(type(BaseModel)). The classes whose
+            excluded_model_classes: iterable(type(BaseModel)). The classes whose
                 references don't count.
             label: str|None. The label of the transform.
         """
         super().__init__(label=label)
-        ignored = frozenset(ignored_model_classes)
+        excluded = frozenset(excluded_model_classes)
         # NOTE: Models with the NOT_APPLICABLE deletion policy never refer to
         # users, so they are skipped to save queries.
-        self.model_classes = [
+        self.model_classes_to_query = [
             model_class
             for model_class in models.Registry.get_all_storage_model_classes()
-            if model_class not in ignored
+            if model_class not in excluded
             and model_class.get_deletion_policy()
             != base_models.DELETION_POLICY.NOT_APPLICABLE
         ]
@@ -77,10 +77,12 @@ class FilterReferencedUserIds(beam.PTransform):  # type: ignore[misc]
         """
         return (
             user_ids.pipeline
-            | 'Create model classes' >> beam.Create(self.model_classes)
-            | 'Get referenced user IDs'
+            | 'Create model classes to query'
+            >> beam.Create(self.model_classes_to_query)
+            | 'Get user IDs referenced by each model class'
             >> beam.FlatMap(
-                _yield_referenced_user_ids, beam.pvalue.AsIter(user_ids)
+                _yield_user_ids_referenced_by_model_class,
+                beam.pvalue.AsIter(user_ids),
             )
             # NOTE: Pylint mistakes beam.Distinct, a decorated PTransform, for a
             # function that is missing its input.
@@ -88,7 +90,7 @@ class FilterReferencedUserIds(beam.PTransform):  # type: ignore[misc]
         )
 
 
-def _yield_referenced_user_ids(
+def _yield_user_ids_referenced_by_model_class(
     model_class: type[base_models.BaseModel], user_ids: abc.Iterable[str]
 ) -> abc.Iterator[str]:
     """Yields the user IDs that the model class refers to.

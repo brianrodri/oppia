@@ -14,12 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for jobs.transforms.user_transforms."""
+"""Unit tests for jobs.transforms.user_reference_transforms."""
 
 from __future__ import annotations
 
 from core.jobs import job_test_utils
-from core.jobs.transforms import user_transforms
+from core.jobs.transforms import user_reference_transforms
 from core.platform import models
 
 import apache_beam as beam
@@ -36,7 +36,7 @@ base_models, user_models = models.Registry.import_models(
 datastore_services = models.Registry.import_datastore_services()
 
 
-class FilterReferencedUserIdsTests(job_test_utils.PipelinedTestBase):
+class KeepUsersReferencedBySomeModelTests(job_test_utils.PipelinedTestBase):
     def put_multi(self, model_list: Sequence[base_models.BaseModel]) -> None:
         """Puts the given models into the datastore."""
         datastore_services.update_timestamps_multi(model_list)
@@ -63,14 +63,14 @@ class FilterReferencedUserIdsTests(job_test_utils.PipelinedTestBase):
         self.assert_pcoll_empty(
             self.pipeline
             | beam.Create([])
-            | user_transforms.FilterReferencedUserIds()
+            | user_reference_transforms.KeepUsersReferencedBySomeModel()
         )
 
     def test_yields_only_user_ids_that_a_model_refers_to(self) -> None:
         self.assert_pcoll_equal(
             self.pipeline
             | beam.Create(['uid_learner', 'uid_settings_only', 'uid_unknown'])
-            | user_transforms.FilterReferencedUserIds(),
+            | user_reference_transforms.KeepUsersReferencedBySomeModel(),
             ['uid_learner', 'uid_settings_only'],
         )
 
@@ -88,16 +88,16 @@ class FilterReferencedUserIdsTests(job_test_utils.PipelinedTestBase):
         self.assert_pcoll_equal(
             self.pipeline
             | beam.Create(['uid_learner'])
-            | user_transforms.FilterReferencedUserIds(),
+            | user_reference_transforms.KeepUsersReferencedBySomeModel(),
             ['uid_learner'],
         )
 
-    def test_references_from_ignored_models_do_not_count(self) -> None:
+    def test_references_from_excluded_models_do_not_count(self) -> None:
         self.assert_pcoll_equal(
             self.pipeline
             | beam.Create(['uid_learner', 'uid_settings_only'])
-            | user_transforms.FilterReferencedUserIds(
-                ignored_model_classes=[user_models.UserSettingsModel]
+            | user_reference_transforms.KeepUsersReferencedBySomeModel(
+                excluded_model_classes=[user_models.UserSettingsModel]
             ),
             ['uid_learner'],
         )

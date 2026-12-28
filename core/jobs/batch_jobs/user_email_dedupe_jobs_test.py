@@ -73,7 +73,7 @@ def stderr(message: str) -> job_run_result.JobRunResult:
     return job_run_result.JobRunResult.as_stderr(message)
 
 
-class DedupeJobTestBase(job_test_utils.JobTestBase):
+class EmailConflictJobTestBase(job_test_utils.JobTestBase):
     """Shared helpers for the dedupe job tests."""
 
     def put_user(
@@ -114,8 +114,8 @@ class DedupeJobTestBase(job_test_utils.JobTestBase):
         self.assertEqual(model.email, email)
 
 
-class RepairDuplicateUserEmailsJobTests(DedupeJobTestBase):
-    JOB_CLASS = user_email_dedupe_jobs.RepairDuplicateUserEmailsJob
+class RepairEmailsLinkedToManyUsersJobTests(EmailConflictJobTestBase):
+    JOB_CLASS = user_email_dedupe_jobs.RepairEmailsLinkedToManyUsersJob
 
     def test_empty_storage_reports_zero_ok_users(self) -> None:
         self.assert_job_output_is_empty()
@@ -333,7 +333,7 @@ class RepairDuplicateUserEmailsJobTests(DedupeJobTestBase):
         self.assert_email('uid_b', 'uid_b@duplicate.invalid')
         self.assert_email('uid_c', 'x@x.com')
 
-    def test_users_with_tied_sort_keys_are_reported(self) -> None:
+    def test_users_with_tied_ranks_are_reported(self) -> None:
         self.put_user('uid_a', 'x@x.com')
         self.put_user('uid_b', 'x@x.com')
 
@@ -394,25 +394,29 @@ class RepairDuplicateUserEmailsJobTests(DedupeJobTestBase):
 
         self.assert_job_output_is([stdout('OK: 2')])
 
-    def test_email_is_kept_by_user_with_greatest_sort_key(self) -> None:
+    def test_email_is_kept_by_user_with_highest_rank(self) -> None:
         self.put_user('uid_a', 'x@x.com', last_logged_in=NEWER)
         self.put_user('uid_b', 'x@x.com', last_logged_in=OLDER)
 
         with self.swap(
-            user_email_dedupe_jobs, 'get_sort_key', lambda user: user.user_id
+            user_email_dedupe_jobs,
+            'get_email_conflict_rank',
+            lambda user: user.user_id,
         ):
             self.run_job_and_ignore_output()
 
         self.assert_email('uid_a', 'uid_a@duplicate.invalid')
         self.assert_email('uid_b', 'x@x.com')
 
-    def test_no_sort_key_can_take_the_email_of_an_active_user(self) -> None:
+    def test_no_rank_can_take_the_email_of_an_active_user(self) -> None:
         self.put_user('uid_a', 'x@x.com')
         self.put_user('uid_b', 'x@x.com')
         self.put_activity('uid_a')
 
         with self.swap(
-            user_email_dedupe_jobs, 'get_sort_key', lambda user: user.user_id
+            user_email_dedupe_jobs,
+            'get_email_conflict_rank',
+            lambda user: user.user_id,
         ):
             self.run_job_and_ignore_output()
 
@@ -425,8 +429,8 @@ class RepairDuplicateUserEmailsJobTests(DedupeJobTestBase):
         self._exit_pipeline_context()
 
 
-class AuditDuplicateUserEmailsJobTests(DedupeJobTestBase):
-    JOB_CLASS = user_email_dedupe_jobs.AuditDuplicateUserEmailsJob
+class AuditEmailsLinkedToManyUsersJobTests(EmailConflictJobTestBase):
+    JOB_CLASS = user_email_dedupe_jobs.AuditEmailsLinkedToManyUsersJob
 
     def test_replacements_are_reported_without_being_saved(self) -> None:
         self.put_user('uid_a', 'x@x.com', last_logged_in=OLDER)
